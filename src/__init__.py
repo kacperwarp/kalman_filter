@@ -1,4 +1,4 @@
-"""Pakiet implementacji filtru Kalmana — predykcja trajektorii 2D."""
+"""Kalman filter implementation package: 2D trajectory prediction."""
 
 from .model import build_F, build_H, build_Q, build_R
 from .kalman import KalmanFilter

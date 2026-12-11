@@ -1,18 +1,20 @@
 """
-Miary jakości predykcji i estymacji filtru Kalmana.
+Quality metrics for Kalman filter estimation and prediction.
 """
+
+from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
 
 def rmse(pred: np.ndarray, true: np.ndarray) -> float:
-    """Błąd średniokwadratowy (RMSE) pozycji 2D."""
+    """Root mean squared error (RMSE) of 2D positions."""
     return float(np.sqrt(np.mean(np.sum((pred - true)**2, axis=1))))
 
 
 def mae(pred: np.ndarray, true: np.ndarray) -> float:
-    """Średni błąd bezwzględny (MAE) pozycji 2D."""
+    """Mean absolute error (MAE) of 2D positions (mean Euclidean distance)."""
     return float(np.mean(np.linalg.norm(pred - true, axis=1)))
 
 
@@ -26,8 +28,8 @@ def sigma_analysis(
     q_filter: float | None = None,
 ) -> pd.DataFrame:
     """
-    Analiza RMSE/MAE dla różnych wartości szumu pomiarowego σ.
-    Zwraca DataFrame z kolumnami: sigma, rmse_est, mae_est, rmse_pred, mae_pred.
+    RMSE/MAE for different measurement noise levels σ.
+    Returns a DataFrame with columns: sigma, rmse_est, mae_est, rmse_pred, mae_pred.
     """
     from .simulation import run_simulation
 
@@ -54,9 +56,9 @@ def horizon_analysis(
     q_filter: float | None = None,
 ) -> pd.DataFrame:
     """
-    Analiza RMSE/MAE estymacji i predykcji dla różnych horyzontów predykcji.
+    Estimation and prediction RMSE/MAE for different prediction horizons.
 
-    Zwraca DataFrame z kolumnami: horizon, rmse_est, mae_est, rmse_pred, mae_pred.
+    Returns a DataFrame with columns: horizon, rmse_est, mae_est, rmse_pred, mae_pred.
     """
     from .simulation import run_simulation
 

@@ -1,4 +1,6 @@
-"""Funkcje rysowania dla symulacji pygame — trajektoria, dron, legenda."""
+"""Drawing helpers for the pygame simulation: trajectory, drone, legend."""
+
+from __future__ import annotations
 
 import math
 from typing import Callable
@@ -14,12 +16,12 @@ from .constants import (
 )
 
 
-# ── Transformacja współrzędnych ───────────────────────────────────────────────
+# ── Coordinate transform ───────────────────────────────────────────────
 
 def make_transform(bounds: tuple, field_rect: pygame.Rect) -> Callable:
     """
-    Zwraca funkcję conv(pt) mapującą współrzędne symulacji → piksele ekranu.
-    Oś Y jest odwrócona (ekran: y rośnie w dół; symulacja: y rośnie w górę).
+    Return conv(pt) mapping simulation coordinates to screen pixels.
+    The Y axis is flipped (screen y grows down, simulation y grows up).
     """
     xmin, xmax, ymin, ymax = bounds
     rw = (xmax - xmin) or 1
@@ -34,7 +36,7 @@ def make_transform(bounds: tuple, field_rect: pygame.Rect) -> Callable:
     return conv
 
 
-# ── Rysowanie pola symulacji ──────────────────────────────────────────────────
+# ── Plot area drawing ──────────────────────────────────────────────────
 
 def draw_grid(surf: pygame.Surface, conv: Callable,
               bounds: tuple, field_rect: pygame.Rect) -> None:
@@ -73,11 +75,11 @@ def draw_dashed(surf: pygame.Surface, color: tuple,
         pos, on = end, not on
 
 
-# ── Ikony obiektów ────────────────────────────────────────────────────────────
+# ── Object icons ────────────────────────────────────────────────────────────
 
 def draw_drone(surf: pygame.Surface, pos: tuple,
                color: tuple = C_DRONE, size: int = 15) -> None:
-    """Dron: 4 ramiona skośne (układ X) + koła rotorów + korpus."""
+    """Drone: 4 diagonal arms (X layout) + rotor circles + body."""
     cx, cy = int(pos[0]), int(pos[1])
     d = int(size * 0.72)
     for dx, dy in [(d, d), (-d, d), (d, -d), (-d, -d)]:
@@ -89,19 +91,19 @@ def draw_drone(surf: pygame.Surface, pos: tuple,
 
 def draw_diamond(surf: pygame.Surface, pos: tuple,
                  size: int = 9, color: tuple = C_FUTURE, width: int = 2) -> None:
-    """Romb zaznaczający prawdziwą przyszłą pozycję (cel predykcji)."""
+    """Diamond marking the true future position (prediction target)."""
     cx, cy = int(pos[0]), int(pos[1])
     pygame.draw.polygon(surf, color,
         [(cx, cy - size), (cx + size, cy), (cx, cy + size), (cx - size, cy)],
         width)
 
 
-# ── Osie numeryczne ───────────────────────────────────────────────────────────
+# ── Numeric axes ───────────────────────────────────────────────────────────
 
 def draw_axes(surf: pygame.Surface, conv: Callable,
               bounds: tuple, field_rect: pygame.Rect,
               font: pygame.font.Font) -> None:
-    """Etykiety numeryczne osi X (pod polem) i Y (po lewej stronie pola)."""
+    """Numeric labels for the X axis (below the plot) and Y axis (left of the plot)."""
     xmin, xmax, ymin, ymax = bounds
     step_x = max(1, round((xmax - xmin) / 10))
     step_y = max(1, round((ymax - ymin) / 8))
@@ -109,41 +111,42 @@ def draw_axes(surf: pygame.Surface, conv: Callable,
     start_x = math.ceil(xmin / step_x) * step_x
     start_y = math.ceil(ymin / step_y) * step_y
 
-    # Etykiety osi X — tuż pod dolną krawędzią pola
+    # X axis labels, just below the bottom edge
     xi = start_x
     while xi <= xmax + step_x:
         px, _ = conv((xi, ymin))
         if field_rect.left + 2 <= px <= field_rect.right - 2:
-            lbl = font.render(str(int(xi)), False, _AXIS_COL)
+            lbl = font.render(str(int(xi)), True, _AXIS_COL)
             surf.blit(lbl, (px - lbl.get_width() // 2, field_rect.bottom + 2))
         xi += step_x
 
-    # Etykiety osi Y — tuż na lewo od lewej krawędzi pola
+    # Y axis labels, just left of the left edge
     yi = start_y
     while yi <= ymax + step_y:
         _, py = conv((xmin, yi))
         if field_rect.top + 2 <= py <= field_rect.bottom - 2:
-            lbl = font.render(str(int(yi)), False, _AXIS_COL)
+            lbl = font.render(str(int(yi)), True, _AXIS_COL)
             surf.blit(lbl, (field_rect.left - lbl.get_width() - 4, py - lbl.get_height() // 2))
         yi += step_y
 
 
-# ── Legenda overlay ───────────────────────────────────────────────────────────
+# ── Legend overlay ───────────────────────────────────────────────────────────
 
 def draw_legend_overlay(surf: pygame.Surface, field_rect: pygame.Rect,
                         font: pygame.font.Font) -> None:
-    """Mini-legenda semi-transparent w prawym dolnym rogu pola symulacji."""
+    """Semi-transparent mini legend in the bottom-right corner of the plot area."""
     items = [
-        (C_TRUE,    "Trajektoria rzeczywista"),
-        (C_MEAS,    "Pomiary sensora"),
-        (C_OUTLIER, "Pomiar z outlierem"),
-        (C_EST,     "Estymacja FK / dron"),
-        (C_PRED,    "Predykcja FK"),
-        (C_FUTURE,  "Cel predykcji (+n krokow)"),
+        (C_TRUE,    "True trajectory"),
+        (C_MEAS,    "Sensor measurements"),
+        (C_OUTLIER, "Outlier measurement"),
+        (C_EST,     "KF estimate / drone"),
+        (C_PRED,    "KF prediction"),
+        (C_FUTURE,  "Prediction target (+n steps)"),
     ]
     pad    = 8
     line_h = 20
-    leg_w  = 196
+    # width from the actual font (system fonts differ on Win/macOS/Linux)
+    leg_w  = 23 + max(font.size(label)[0] for _, label in items) + pad
     leg_h  = len(items) * line_h + 2 * pad
 
     leg = pygame.Surface((leg_w, leg_h), pygame.SRCALPHA)
@@ -152,7 +155,7 @@ def draw_legend_overlay(surf: pygame.Surface, field_rect: pygame.Rect,
     for i, (color, label) in enumerate(items):
         y = pad + i * line_h
         pygame.draw.circle(leg, color, (10, y + 8), 5)
-        leg.blit(font.render(label, False, (182, 188, 202)), (23, y + 1))
+        leg.blit(font.render(label, True, (182, 188, 202)), (23, y + 1))
 
     surf.blit(leg, (field_rect.right - leg_w - 8,
                     field_rect.bottom - leg_h - 8))

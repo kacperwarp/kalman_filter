@@ -1,4 +1,6 @@
-"""Klasy interfejsu użytkownika: Slider i Button."""
+"""UI widgets: Slider and Button."""
+
+from __future__ import annotations
 
 import pygame
 from .constants import C_ACCENT, C_DIM, C_TEXT, DIV
@@ -6,10 +8,10 @@ from .constants import C_ACCENT, C_DIM, C_TEXT, DIV
 
 class Slider:
     """
-    Poziomy suwak z etykietą i wartością liczbową.
+    Horizontal slider with a label and a numeric value.
 
-    Tryb compact=True (toolbar): etykieta + wartość na jednej linii nad suwaczkiem.
-    Tryb compact=False (panel boczny): etykieta nad, wartość po prawej stronie.
+    compact=True (toolbar): label + value on one line above the track.
+    compact=False (side panel): label above, value on the right.
     """
 
     def __init__(self, x: int, y: int, w: int, label: str,
@@ -27,6 +29,11 @@ class Slider:
     def value(self) -> float:
         return self._val
 
+    def set_range(self, lo: float, hi: float, value: float, fmt: str) -> None:
+        """Change the slider range, value and display format (e.g. on a mode switch)."""
+        self.lo, self.hi, self.fmt = lo, hi, fmt
+        self._val = self._clamp(float(value))
+
     def _clamp(self, v: float) -> float:
         v = max(self.lo, min(self.hi, v))
         if self.step:
@@ -41,7 +48,7 @@ class Slider:
         return pygame.Rect(hx - 8, self.track.y - 7, 16, 19)
 
     def handle_event(self, ev: pygame.event.Event) -> bool:
-        """Zwraca True jeśli wartość suwaka się zmieniła."""
+        """Return True if the slider value changed."""
         changed = False
         if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
             if self._handle().inflate(14, 4).collidepoint(ev.pos):
@@ -58,31 +65,31 @@ class Slider:
 
     def draw(self, surf: pygame.Surface, fsm: pygame.font.Font,
              flabel: pygame.font.Font, compact: bool = False) -> None:
-        # Track tło
+        # Track background
         pygame.draw.rect(surf, DIV, self.track, border_radius=3)
-        # Fill (wypełnienie do aktualnej wartości)
+        # Fill up to the current value
         fill = pygame.Rect(self.track.x, self.track.y,
                            int(self.track.w * self._t()), self.track.h)
         if fill.w > 0:
             pygame.draw.rect(surf, C_ACCENT, fill, border_radius=3)
-        # Uchwyt
+        # Handle
         hr = self._handle()
         pygame.draw.rect(surf, C_ACCENT, hr, border_radius=4)
         pygame.draw.rect(surf, C_TEXT, hr, 1, border_radius=4)
-        # Etykieta i wartość
+        # Label and value
         if compact:
             lbl = f"{self.label}: {self.fmt.format(self._val)}"
-            surf.blit(flabel.render(lbl, False, C_DIM),
+            surf.blit(flabel.render(lbl, True, C_DIM),
                       (self.track.x, self.track.y - 20))
         else:
-            surf.blit(flabel.render(self.label, False, C_DIM),
+            surf.blit(flabel.render(self.label, True, C_DIM),
                       (self.track.x, self.track.y - 22))
-            surf.blit(fsm.render(self.fmt.format(self._val), False, C_ACCENT),
+            surf.blit(fsm.render(self.fmt.format(self._val), True, C_ACCENT),
                       (self.track.right + 10, self.track.y - 5))
 
 
 class Button:
-    """Klikalne prostokątne pole z etykietą tekstową."""
+    """Clickable rectangle with a text label."""
 
     def __init__(self, x: int, y: int, w: int, h: int, label: str):
         self.rect  = pygame.Rect(x, y, w, h)
@@ -101,5 +108,5 @@ class Button:
         col = C_ACCENT if self.hover else DIV
         pygame.draw.rect(surf, col,   self.rect, border_radius=6)
         pygame.draw.rect(surf, C_DIM, self.rect, 1, border_radius=6)
-        txt = font.render(self.label, False, C_TEXT)
+        txt = font.render(self.label, True, C_TEXT)
         surf.blit(txt, txt.get_rect(center=self.rect.center))

@@ -1,4 +1,4 @@
-"""Punkt wejściowy interaktywnej symulacji filtru Kalmana."""
+"""Entry point for the interactive Kalman filter simulation."""
 from sim.app import main
 
 if __name__ == "__main__":

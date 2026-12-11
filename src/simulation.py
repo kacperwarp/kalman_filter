@@ -1,6 +1,8 @@
 """
-Generowanie trajektorii i pomiarów oraz główna pętla symulacji.
+Trajectory and measurement generation, and the main simulation loop.
 """
+
+from __future__ import annotations
 
 import numpy as np
 
@@ -10,10 +12,10 @@ from .kalman import KalmanFilter
 
 def generate_trajectory(N: int, dt: float, q: float, seed: int = 42) -> np.ndarray:
     """
-    Generuje rzeczywistą trajektorię zgodnie z modelem CV
-    z małym szumem procesowym (zakłócenia dynamiki).
+    Generate a ground-truth trajectory from the CV model
+    with small process noise (perturbed dynamics).
 
-    Zwraca tablicę (N, 4): [x, y, vx, vy] dla każdego kroku.
+    Returns an (N, 4) array: [x, y, vx, vy] for each step.
     """
     rng = np.random.default_rng(seed)
     F = build_F(dt)
@@ -21,7 +23,7 @@ def generate_trajectory(N: int, dt: float, q: float, seed: int = 42) -> np.ndarr
     L = np.linalg.cholesky(Q)
 
     states = np.zeros((N, 4))
-    x = np.array([0.0, 0.0, 1.2, 0.5])  # stan początkowy
+    x = np.array([0.0, 0.0, 1.2, 0.5])  # initial state
 
     for k in range(N):
         states[k] = x
@@ -40,12 +42,12 @@ def generate_measurements(
     outlier_scale: float = 8.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Dodaje szum pomiarowy do pozycji z opcjonalnymi zaburzeniami.
+    Add measurement noise to positions, with optional disturbances.
 
-    Zwraca (measurements, valid_mask, outlier_mask):
-      measurements  (N, 2) — zaszumione pomiary (zawsze wypełnione, dla dropout krok losowy)
-      valid_mask    (N,)   bool — True gdy pomiar dostępny (sensor nie milczał)
-      outlier_mask  (N,)   bool — True gdy krok miał outlier (duży błąd)
+    Returns (measurements, valid_mask, outlier_mask):
+      measurements  (N, 2) — noisy measurements (always filled, even for dropped steps)
+      valid_mask    (N,)   bool — True when a measurement is available (sensor not silent)
+      outlier_mask  (N,)   bool — True when the step has an outlier (large error)
     """
     rng = np.random.default_rng(seed)
     N = len(states)
@@ -55,14 +57,14 @@ def generate_measurements(
     noise = rng.standard_normal((N, 2)) * sigma
     measurements = true_pos + noise
 
-    # Outliers: zastąp szum dużo większym
+    # Outliers: replace the noise with much larger noise
     outlier_mask = np.zeros(N, dtype=bool)
     if p_outlier > 0:
         outlier_mask = rng.random(N) < p_outlier
         big_noise = rng.standard_normal((outlier_mask.sum(), 2)) * sigma * outlier_scale
         measurements[outlier_mask] = true_pos[outlier_mask] + big_noise
 
-    # Dropout: oznacz kroki bez pomiaru
+    # Dropout: mark steps without a measurement
     valid_mask = np.ones(N, dtype=bool)
     if p_dropout > 0:
         valid_mask = rng.random(N) >= p_dropout
@@ -84,11 +86,11 @@ def run_simulation(
     freeze_from_step: int | None = None,
     resume_from_step: int | None = None,
 ) -> dict:
-    """Jeden kompletny przebieg FK: generowanie trajektorii, pomiarów, filtracja, predykcja, ocena."""
-    # Import wewnętrzny — unika cyklicznej zależności na poziomie modułu
+    """One full KF run: generate trajectory and measurements, filter, predict, evaluate."""
+    # Local import avoids a circular dependency at module level
     from .metrics import rmse, mae
 
-    q_f = q_filter if q_filter is not None else q   # model mismatch: filter może używać innego Q
+    q_f = q_filter if q_filter is not None else q   # model mismatch: the filter may use a different Q
 
     F = build_F(dt)
     H = build_H()
@@ -101,7 +103,7 @@ def run_simulation(
         p_dropout=p_dropout, p_outlier=p_outlier,
     )
 
-    # vx=vy=0 — filtr potrzebuje kilku kroków obserwacji by wyestymować prędkość
+    # vx=vy=0: the filter needs a few observed steps to estimate velocity
     x0 = np.array([measurements[0, 0], measurements[0, 1], 0.0, 0.0])
     P0 = np.diag([sigma**2, sigma**2, 1.0, 1.0])
 
@@ -125,7 +127,7 @@ def run_simulation(
     true_pos = states[:, :2]
     est_pos  = estimates[:, :2]
 
-    # Predykcja oceniana na pozycji k+horizon (jeśli dostępna)
+    # A prediction made at step k is scored against the true position at k+horizon
     pred_true = states[horizon:, :2]
     pred_est  = predictions[:N - horizon]
 
@@ -156,14 +158,14 @@ def run_simulation_on_track(
     resume_from_step: int | None = None,
 ) -> dict:
     """
-    Uruchamia FK na rzeczywistej trajektorii (np. z datasetu TrajAir).
+    Run the KF on a real trajectory (e.g. from the TrajAir dataset).
 
-    Parametry
+    Parameters
     ----------
-    true_positions : (N, 2) — prawdziwa trasa [x, y]
-    Pozostałe parametry jak w run_simulation().
+    true_positions : (N, 2) — true track [x, y]
+    Other parameters as in run_simulation().
 
-    Zwraca ten sam słownik co run_simulation().
+    Returns the same dict as run_simulation().
     """
     from .metrics import rmse, mae
     from .real_data import positions_to_states
@@ -176,9 +178,9 @@ def run_simulation_on_track(
     Q = build_Q(q)
     R = build_R(sigma)
 
-    # Pomiary = pozycje ADS-B bezpośrednio (bez dodatkowego szumu).
-    # sigma trafia tylko do R — filtr wie jak bardzo ufać danym, ale nie dodajemy
-    # sztucznego szumu do już zmierzonych pozycji.
+    # Measurements are the ADS-B positions as-is (no extra noise).
+    # sigma only goes into R: it tells the filter how much to trust the data,
+    # without adding artificial noise to positions that were already measured.
     rng = np.random.default_rng(seed + 1)
     measurements = true_positions.astype(float).copy()
     valid_mask   = np.ones(N, dtype=bool)
@@ -192,7 +194,7 @@ def run_simulation_on_track(
             big_noise = rng.standard_normal((n_out, 2)) * sigma * 8.0
             measurements[outlier_mask] = true_positions[outlier_mask] + big_noise
 
-    # vx=vy=0 — filtr potrzebuje kilku kroków obserwacji by wyestymować prędkość
+    # vx=vy=0: the filter needs a few observed steps to estimate velocity
     x0 = np.array([measurements[0, 0], measurements[0, 1], 0.0, 0.0])
     P0 = np.diag([sigma**2, sigma**2, 1.0, 1.0])
 

@@ -1,9 +1,11 @@
 """
-Główna pętla interaktywnej symulacji filtru Kalmana (Pygame).
-Sterowanie: SPACJA (play/pause), R (reset + widok), H (logi), M (tryb Synth/Real),
-            F (freeze pomiarów od bieżącego kroku), ← → (trasa w trybie Real),
-            scroll myszy (zoom mapy), drag lewym (pan mapy).
+Main loop of the interactive Kalman filter simulation (pygame).
+Controls: SPACE (play/pause), R (reset + view), H (log), M (SYNTH/REAL mode),
+          F (freeze measurements from the current step), ← → (track in REAL mode),
+          mouse wheel (zoom), left-drag (pan), Ctrl+C (copy log rows).
 """
+
+from __future__ import annotations
 
 import sys
 import tkinter as tk
@@ -24,6 +26,7 @@ from .constants import (
     N, DT, SEED, SIGMA_DEF, Q_DEF, HORIZON_DEF, SPEED_DEF, LOG_VISIBLE,
     P_DROPOUT_DEF, P_OUTLIER_DEF,
     SIGMA_REAL, Q_REAL,
+    SIGMA_RANGE_SYNTH, Q_RANGE_SYNTH, SIGMA_RANGE_REAL, Q_RANGE_REAL,
 )
 from .ui import Slider, Button
 from .renderer import (
@@ -32,7 +35,7 @@ from .renderer import (
     draw_legend_overlay,
 )
 
-# ── Trasy TrajAir ─────────────────────────────────────────────────────────────
+# ── TrajAir tracks ────────────────────────────────────────────────────────────
 _DATA_ROOT = Path("data/7days1/processed_data")
 _SELECTED_FILES = [
     "115.txt", "117.txt", "12.txt", "121.txt", "130.txt",
@@ -49,27 +52,27 @@ try:
 except Exception:
     _real_track_paths = []
 
-_traj_cache: dict = {}   # path → positions; unika wielokrotnego czytania pliku
+_traj_cache: dict = {}   # path → positions; avoids re-reading files
 
 
 def _validate_data() -> str | None:
-    """Sprawdza dostępność i format danych TrajAir. Zwraca komunikat błędu lub None."""
+    """Check that TrajAir data exists and has the right format. Returns an error message or None."""
     if not _DATA_ROOT.exists():
-        return (f"Brak katalogu danych:  {_DATA_ROOT}\n"
-                f"Pobierz TrajAir i umieść w  data/7days1/processed_data/")
+        return (f"Data directory not found:  {_DATA_ROOT}\n"
+                f"Download TrajAir and place it in  data/7days1/processed_data/")
     if not (_DATA_ROOT / "test").exists():
-        return f"Brak podkatalogu:  {_DATA_ROOT / 'test'}"
+        return f"Missing subdirectory:  {_DATA_ROOT / 'test'}"
     if not _real_track_paths:
-        return (f"Nie znaleziono plików tras w  {_DATA_ROOT / 'test'}\n"
-                f"Oczekiwane: {', '.join(_SELECTED_FILES[:4])}, ...")
+        return (f"No track files found in  {_DATA_ROOT / 'test'}\n"
+                f"Expected: {', '.join(_SELECTED_FILES[:4])}, ...")
     try:
         sample = np.loadtxt(_real_track_paths[0])
         if sample.ndim < 2 or sample.shape[1] < 5:
             cols = sample.shape[1] if sample.ndim == 2 else "?"
-            return (f"Nieprawidłowy format:  {Path(_real_track_paths[0]).name}\n"
-                    f"Oczekiwano 7 kolumn (frame_id aircraft_id x y z vx vy), znaleziono {cols}")
+            return (f"Invalid format:  {Path(_real_track_paths[0]).name}\n"
+                    f"Expected 7 columns (frame_id aircraft_id x y z vx vy), found {cols}")
     except Exception as exc:
-        return f"Błąd odczytu danych:\n{exc}"
+        return f"Failed to read data:\n{exc}"
     return None
 
 
@@ -91,7 +94,7 @@ def _copy_to_clipboard(text: str) -> None:
         pass
 
 
-# ── Kolory ────────────────────────────────────────────────────────────────────
+# ── Colors ──────────────────────────────────────────────────────────────────────
 _LC_STEP = ( 85,  90, 110)
 _LC_TRUE = (140, 145, 160)
 _LC_EST  = (190, 115,  35)
@@ -101,17 +104,17 @@ _LC_NUM  = (195, 200, 215)
 _LC_ERR  = ( 85,  90, 110)
 C_MODE_REAL  = ( 80, 200, 120)
 C_MODE_SYNTH = (120, 150, 220)
-C_FREEZE_COL = (220,  80,  80)   # kolor linii open-loop po freeze
+C_FREEZE_COL = (220,  80,  80)   # open-loop line color after freeze
 
 
 def _blit_segs(surf, font, segs, x, y):
     for text, color in segs:
-        s = font.render(text, False, color)
+        s = font.render(text, True, color)
         surf.blit(s, (x, y))
         x += s.get_width()
 
 
-# ── Transformacja z kamerą ────────────────────────────────────────────────────
+# ── Camera transform ──────────────────────────────────────────────────────────
 
 def _make_cam_conv(bounds, fr, cam_zoom, cam_pan):
     xmin, xmax, ymin, ymax = bounds
@@ -135,7 +138,7 @@ def _make_cam_conv(bounds, fr, cam_zoom, cam_pan):
     return conv, inv_conv
 
 
-# ── Uruchamianie symulacji ─────────────────────────────────────────────────────
+# ── Running the simulation ─────────────────────────────────────────────────────
 
 def _run_sim(sigma, q, horizon, p_dropout=0.0, p_outlier=0.0,
              freeze_from_step=None, resume_from_step=None):
@@ -178,21 +181,30 @@ def _field_rect(show_logs):
                        W - 2 * MARGIN_X, field_h)
 
 
+# Native monospace font per OS. pygame silently maps missing names to Courier
+# on macOS, so the platform's own font has to come first.
+if sys.platform == "darwin":
+    _FONT_NAMES = ("Menlo", "Monaco")
+elif sys.platform.startswith("win"):
+    _FONT_NAMES = ("Consolas", "Lucida Console")
+else:
+    _FONT_NAMES = ("DejaVu Sans Mono", "Liberation Mono", "Ubuntu Mono")
+
+
 def _make_font(size, bold=False):
-    for name in ("Consolas", "Courier New", "Lucida Console", None):
-        try:
-            return pygame.font.SysFont(name, size, bold=bold)
-        except Exception:
-            pass
-    return pygame.font.SysFont(None, size, bold=bold)
+    for name in _FONT_NAMES:
+        path = pygame.font.match_font(name, bold=bold)
+        if path:
+            return pygame.font.Font(path, size)
+    return pygame.font.SysFont("monospace", size, bold=bold)
 
 
-# ── Główna pętla ──────────────────────────────────────────────────────────────
+# ── Main loop ─────────────────────────────────────────────────────────────────
 
 def main() -> None:
     pygame.init()
     surf  = pygame.display.set_mode((W, H))
-    pygame.display.set_caption("Filtr Kalmana — symulacja interaktywna")
+    pygame.display.set_caption("Kalman filter — interactive simulation")
     clock = pygame.time.Clock()
 
     f_big   = _make_font(19, bold=True)
@@ -202,49 +214,49 @@ def main() -> None:
     f_label = _make_font(13)
     f_xs    = _make_font(11)
 
-    # ── Suwaki — po prawej, większe odstępy (start x=625, co 130px) ──────────
-    sl_sigma   = Slider( 625, 34, 105, "sigma",    0.3,  8.0, SIGMA_DEF,    fmt="{:.1f}")
-    sl_q       = Slider( 755, 34, 105, "q",        0.01, 0.50, Q_DEF,       fmt="{:.3f}")
-    sl_horizon = Slider( 885, 34, 105, "horyzont", 1,    20,   HORIZON_DEF, step=1, fmt="{:.0f}")
-    sl_speed   = Slider(1015, 34, 105, "predkosc", 1,    30,   SPEED_DEF,   step=1, fmt="{:.0f}")
+    # ── Sliders: right side, start x=625, every 130 px ───────────────────────
+    sl_sigma   = Slider( 625, 34, 105, "sigma", *SIGMA_RANGE_SYNTH[:2], SIGMA_DEF, fmt=SIGMA_RANGE_SYNTH[2])
+    sl_q       = Slider( 755, 34, 105, "q",     *Q_RANGE_SYNTH[:2],     Q_DEF,     fmt=Q_RANGE_SYNTH[2])
+    sl_horizon = Slider( 885, 34, 105, "horizon",  1,    20,   HORIZON_DEF, step=1, fmt="{:.0f}")
+    sl_speed   = Slider(1015, 34, 105, "speed",    1,    30,   SPEED_DEF,   step=1, fmt="{:.0f}")
     sl_dropout = Slider(1150, 34,  95, "drop%",    0.0,  0.5,  P_DROPOUT_DEF, fmt="{:.2f}")
     sl_outlier = Slider(1265, 34,  95, "spike%",   0.0,  0.5,  P_OUTLIER_DEF, fmt="{:.2f}")
     sliders = [sl_sigma, sl_q, sl_horizon, sl_speed, sl_dropout, sl_outlier]
 
-    # ── Przyciski ─────────────────────────────────────────────────────────────
+    # ── Buttons ───────────────────────────────────────────────────────────────
     btn_toggle = Button( 12, 55, 110, 28, "Start [SPC]")
     btn_reset  = Button(132, 55, 100, 28, "Reset  [R]")
-    btn_hud    = Button(242, 55, 110, 28, "Logi   [H]")
+    btn_hud    = Button(242, 55, 110, 28, "Log    [H]")
     btn_mode   = Button(362, 55, 110, 28, "Synth  [M]")
-    btn_freeze = Button(482, 55, 130, 28, "Pomiary    [F]")
+    btn_freeze = Button(482, 55, 130, 28, "Freeze    [F]")
     btn_prev   = Button(624, 55,  62, 28, "< [←]")
     btn_next   = Button(696, 55,  62, 28, "[→] >")
     buttons = [btn_toggle, btn_reset, btn_hud, btn_mode, btn_freeze, btn_prev, btn_next]
 
-    # ── Stan aplikacji ─────────────────────────────────────────────────────────
+    # ── App state ──────────────────────────────────────────────────────────────
     mode          = "synth"
     real_idx      = 0
     freeze_state  = "none"   # "none" | "frozen" | "recovered"
-    freeze_step   = 0        # krok w którym naciśnięto F (zamrożenie)
-    recover_step  = 0        # krok w którym naciśnięto F ponownie (wznowienie)
+    freeze_step   = 0        # step at which F was pressed (freeze)
+    recover_step  = 0        # step at which F was pressed again (resume)
     cam_pan       = np.array([0.0, 0.0])
     cam_zoom     = 1.0
     field_pan_active = False
     pan_start_pos = (0, 0)
     pan_start_cam = np.array([0.0, 0.0])
 
-    # Selekcja wierszy logów
+    # Log row selection
     sel_rows: set = set()
     sel_dragging  = False
     sel_row_start = -1
 
     n_steps = N
 
-    # Trzy symulacje: pełna (base), po freeze (open-loop), po odzysku (przerwa+wznowienie)
+    # Three runs: full (base), after freeze (open-loop), after recovery (gap + resume)
     sim_base, bounds = _run_sim(sl_sigma.value, sl_q.value, sl_horizon.value,
                                 sl_dropout.value, sl_outlier.value)
-    sim_freeze     = None   # obliczany po naciśnięciu F (zamrożenie)
-    sim_recovered  = None   # obliczany po naciśnięciu F po raz drugi (wznowienie)
+    sim_freeze     = None   # computed when F is pressed (freeze)
+    sim_recovered  = None   # computed when F is pressed again (resume)
 
     step       = 0
     playing    = False
@@ -253,6 +265,21 @@ def main() -> None:
     log_lines: list = []
     prev_step  = -1
     log_scroll = 0
+
+    # sigma/q chosen in each mode, restored when switching back
+    mode_params = {"synth": (SIGMA_DEF, Q_DEF), "real": (SIGMA_REAL, Q_REAL)}
+
+    def toggle_mode():
+        """Switch SYNTH <-> REAL: swap slider ranges to the scale of the new mode."""
+        nonlocal mode
+        mode_params[mode] = (sl_sigma.value, sl_q.value)
+        mode = "real" if mode == "synth" else "synth"
+        sigma_rng, q_rng = ((SIGMA_RANGE_REAL, Q_RANGE_REAL) if mode == "real"
+                            else (SIGMA_RANGE_SYNTH, Q_RANGE_SYNTH))
+        sigma_v, q_v = mode_params[mode]
+        sl_sigma.set_range(sigma_rng[0], sigma_rng[1], sigma_v, sigma_rng[2])
+        sl_q.set_range(q_rng[0], q_rng[1], q_v, q_rng[2])
+        do_reset()
 
     def do_reset(reset_cam=True):
         nonlocal sim_base, bounds, sim_freeze, sim_recovered
@@ -277,7 +304,7 @@ def main() -> None:
             cam_zoom = 1.0
 
     def activate_freeze():
-        """none → frozen: zamraża pomiary od bieżącego kroku."""
+        """none → frozen: stop using measurements from the current step."""
         nonlocal sim_freeze, freeze_step, freeze_state
         freeze_step  = step
         freeze_state = "frozen"
@@ -293,12 +320,12 @@ def main() -> None:
                                      freeze_from_step=freeze_step)
 
     def activate_recover():
-        """frozen → recovered: wznawia pomiary od NASTĘPNEGO kroku (step+1).
-        Dzięki temu dron nie teleportuje się w momencie naciśnięcia F —
-        sim_recovered[step] == sim_freeze[step] bo krok 'step' jeszcze bez pomiaru."""
+        """frozen → recovered: resume measurements from the NEXT step (step+1).
+        This keeps the drone from jumping when F is pressed:
+        sim_recovered[step] == sim_freeze[step] because step 'step' has no measurement yet."""
         nonlocal sim_recovered, recover_step, freeze_state
         recover_step = step + 1
-        if recover_step >= n_steps:   # naciśnięto F na ostatnim kroku — brak miejsca na recovery
+        if recover_step >= n_steps:   # F pressed on the last step: no room for recovery
             deactivate_all()
             return
         freeze_state = "recovered"
@@ -316,12 +343,12 @@ def main() -> None:
                                         resume_from_step=recover_step)
 
     def deactivate_all():
-        """recovered → none: powrót do stanu bazowego."""
+        """recovered → none: back to the base run."""
         nonlocal sim_freeze, sim_recovered, freeze_state, freeze_step, recover_step
         sim_freeze = None; sim_recovered = None
         freeze_state = "none"; freeze_step = 0; recover_step = 0
 
-    # ── Główna pętla ──────────────────────────────────────────────────────────
+    # ── Main loop ─────────────────────────────────────────────────────────────
     running = True
     while running:
         dt_s = clock.tick(FPS) / 1000.0
@@ -333,7 +360,7 @@ def main() -> None:
             if ev.type == pygame.QUIT:
                 running = False
 
-            # ── Klawiatura ────────────────────────────────────────────────────
+            # ── Keyboard ──────────────────────────────────────────────────────
             if ev.type == pygame.KEYDOWN:
                 if ev.key == pygame.K_SPACE:
                     playing = not playing
@@ -342,8 +369,7 @@ def main() -> None:
                 if ev.key == pygame.K_h:
                     show_logs = not show_logs
                 if ev.key == pygame.K_m:
-                    mode = "real" if mode == "synth" else "synth"
-                    do_reset()
+                    toggle_mode()
                 if ev.key == pygame.K_f:
                     if freeze_state == "none":
                         activate_freeze()
@@ -358,7 +384,7 @@ def main() -> None:
                     real_idx = (real_idx + 1) % len(_real_track_paths)
                     do_reset()
 
-                # Ctrl+C: kopiuj logi
+                # Ctrl+C: copy log rows
                 if ev.key == pygame.K_c and (pygame.key.get_mods() & pygame.KMOD_CTRL):
                     if show_logs and log_lines:
                         start_i = max(0, len(log_lines) - LOG_VISIBLE - log_scroll)
@@ -369,7 +395,7 @@ def main() -> None:
                             to_copy = log_lines[start_i: start_i + LOG_VISIBLE]
                         lines_txt = []
                         for s_i, sp, ep, pp, tgt, err in to_copy:
-                            tgt_str = f"  cel:({tgt[0]:.1f},{tgt[1]:.1f})" if tgt is not None else ""
+                            tgt_str = f"  target:({tgt[0]:.1f},{tgt[1]:.1f})" if tgt is not None else ""
                             lines_txt.append(
                                 f"[k={s_i+1:03d}] true:({sp[0]:.1f},{sp[1]:.1f})"
                                 f"  est:({ep[0]:.1f},{ep[1]:.1f})"
@@ -395,7 +421,7 @@ def main() -> None:
                     max_sc = max(0, len(log_lines) - LOG_VISIBLE)
                     log_scroll = max(0, min(log_scroll, max_sc))
 
-            # ── Mysz: przycisk w dół ──────────────────────────────────────────
+            # ── Mouse: button down ────────────────────────────────────────────
             if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
                 mx, my = ev.pos
                 if fr.collidepoint(mx, my):
@@ -414,7 +440,7 @@ def main() -> None:
                 else:
                     sel_rows = set()
 
-            # ── Mysz: ruch ────────────────────────────────────────────────────
+            # ── Mouse: motion ─────────────────────────────────────────────────
             if ev.type == pygame.MOUSEMOTION:
                 mx, my = ev.pos
                 if field_pan_active:
@@ -429,18 +455,18 @@ def main() -> None:
                     hi = max(sel_row_start, abs_row)
                     sel_rows = set(range(lo, hi + 1))
 
-            # ── Mysz: przycisk w górę ─────────────────────────────────────────
+            # ── Mouse: button up ─────────────────────────────────────────────
             if ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
                 field_pan_active = False
                 sel_dragging = False
 
-            # ── Suwaki ────────────────────────────────────────────────────────
+            # ── Sliders ───────────────────────────────────────────────────────
             for sl in sliders:
                 changed = sl.handle_event(ev)
                 if changed and sl is not sl_speed:
                     need_reset = True
 
-            # ── Przyciski ─────────────────────────────────────────────────────
+            # ── Buttons ────────────────────────────────────────────────────────
             if btn_toggle.handle_event(ev) and step < n_steps - 1:
                 playing = not playing
             if btn_reset.handle_event(ev):
@@ -448,8 +474,7 @@ def main() -> None:
             if btn_hud.handle_event(ev):
                 show_logs = not show_logs
             if btn_mode.handle_event(ev):
-                mode = "real" if mode == "synth" else "synth"
-                do_reset()
+                toggle_mode()
             if btn_freeze.handle_event(ev):
                 if freeze_state == "none":
                     activate_freeze()
@@ -467,7 +492,7 @@ def main() -> None:
         if need_reset:
             do_reset(reset_cam=False)
 
-        # Krok animacji
+        # Animation step
         if playing and step < n_steps - 1:
             facc += sl_speed.value * dt_s
             while facc >= 1.0 and step < n_steps - 1:
@@ -478,13 +503,13 @@ def main() -> None:
         k   = step + 1
         hor = int(sl_horizon.value)
 
-        # Aktywne dane do wyświetlenia
+        # Active data to display
         states  = sim_base["states"]
         meas    = sim_base["measurements"]
         valid_m = sim_base["valid"]
         outlier_m = sim_base["outlier_mask"]
 
-        # Estymaty i predykcje zależne od stanu freeze
+        # Estimates and predictions depend on the freeze state
         if freeze_state == "recovered" and sim_recovered is not None:
             est   = sim_recovered["estimates"]
             preds = sim_recovered["predictions"]
@@ -495,7 +520,7 @@ def main() -> None:
             est   = sim_base["estimates"]
             preds = sim_base["predictions"]
 
-        # Log wiersz
+        # Log row
         if step != prev_step:
             sp  = states[step, :2]
             ep  = est[step, :2]
@@ -505,47 +530,47 @@ def main() -> None:
             log_lines.append((step, sp.copy(), ep.copy(), pp.copy(), tgt, err))
             prev_step = step
 
-        # Etykiety przycisków
+        # Button labels
         btn_toggle.label = "Stop  [SPC]" if playing else "Start [SPC]"
         btn_mode.label   = "Real   [M]" if mode == "synth" else "Synth  [M]"
         if freeze_state == "frozen":
-            btn_freeze.label = "Wznów pom. [F]"
+            btn_freeze.label = "Resume    [F]"
         elif freeze_state == "recovered":
-            btn_freeze.label = "Resetuj    [F]"
+            btn_freeze.label = "Clear     [F]"
         else:
-            btn_freeze.label = "Zamróź pom.[F]"
+            btn_freeze.label = "Freeze    [F]"
 
         fr = _field_rect(show_logs)
         conv, inv_conv = _make_cam_conv(bounds, fr, cam_zoom, cam_pan)
 
-        # ── RYSOWANIE ─────────────────────────────────────────────────────────
+        # ── DRAWING ───────────────────────────────────────────────────────────
         surf.fill(BG)
 
         # Toolbar
         pygame.draw.rect(surf, TOOLBAR_BG, pygame.Rect(0, 0, W, TOOLBAR_H))
         pygame.draw.line(surf, DIV, (0, TOOLBAR_H - 1), (W, TOOLBAR_H - 1))
 
-        # Tytuł + tryb
-        surf.blit(f_big.render("Filtr Kalmana", False, C_ACCENT), (12, 8))
+        # Title + mode
+        surf.blit(f_big.render("Kalman Filter", True, C_ACCENT), (12, 8))
         if freeze_state == "frozen":
             mode_col  = C_FREEZE_COL
-            freeze_sfx = f"  [FREEZE od k={freeze_step+1}]"
+            freeze_sfx = f"  [FREEZE from k={freeze_step+1}]"
         elif freeze_state == "recovered":
             mode_col  = (120, 200, 80)
-            freeze_sfx = f"  [GAP k={freeze_step+1}..{recover_step-1}, wznowienie k={recover_step}]"
+            freeze_sfx = f"  [GAP k={freeze_step+1}..{recover_step-1}, resumed k={recover_step}]"
         else:
             mode_col  = C_MODE_REAL if mode == "real" else C_MODE_SYNTH
             freeze_sfx = ""
         mode_str   = ("REAL" if mode == "real" else "SYNTH") + freeze_sfx
-        surf.blit(f_sm.render(f"[{mode_str}]", False, mode_col), (12, 34))
+        surf.blit(f_sm.render(f"[{mode_str}]", True, mode_col), (12, 34))
 
         if mode == "real" and _real_track_paths:
             track_name = Path(_real_track_paths[real_idx]).stem
             mode_w = f_sm.size(f"[{mode_str}]")[0]
             surf.blit(f_sm.render(f"{real_idx+1}/{len(_real_track_paths)}  ({track_name})",
-                                  False, C_MODE_REAL), (12 + mode_w + 8, 34))
+                                  True, C_MODE_REAL), (12 + mode_w + 8, 34))
 
-        # ── Panel logów ────────────────────────────────────────────────────────
+        # ── Log panel ──────────────────────────────────────────────────────────
         if show_logs:
             log_y = H - LOG_H
             pygame.draw.rect(surf, LOG_BG, pygame.Rect(0, log_y, W, LOG_H))
@@ -554,14 +579,14 @@ def main() -> None:
             max_sc = max(0, total_logs - LOG_VISIBLE)
             log_scroll = min(log_scroll, max_sc)
 
-            lbl_logi = f"LOGI [{total_logs}]:" if total_logs > LOG_VISIBLE else "LOGI:"
-            surf.blit(f_sm.render(lbl_logi, False, C_DIM), (12, log_y + 7))
+            lbl_log = f"LOG [{total_logs}]:" if total_logs > LOG_VISIBLE else "LOG:"
+            surf.blit(f_sm.render(lbl_log, True, C_DIM), (12, log_y + 7))
 
-            hint_parts = ["zaznacz myszą · Ctrl+C: kopiuj"]
+            hint_parts = ["select with mouse · Ctrl+C: copy"]
             if max_sc > 0:
-                hint_parts.append(f"kółko: przewiń [{max_sc - log_scroll}/{max_sc}]")
+                hint_parts.append(f"wheel: scroll [{max_sc - log_scroll}/{max_sc}]")
             hint = "   ".join(hint_parts)
-            hint_surf = f_sm.render(hint, False, C_DIM)
+            hint_surf = f_sm.render(hint, True, C_DIM)
             surf.blit(hint_surf, (W - hint_surf.get_width() - 12, log_y + 7))
 
             start_idx = max(0, total_logs - LOG_VISIBLE - log_scroll)
@@ -581,39 +606,46 @@ def main() -> None:
                     (f"[k={s_i+1:03d}] ", C_ACCENT if hi_row else _LC_STEP),
                     ("true:(", _LC_TRUE),
                     (f"{sp[0]:6.1f},{sp[1]:5.1f})  ", _LC_NUM),
-                    ("estymacja:(", _LC_EST),
+                    ("estimate:(", _LC_EST),
                     (f"{ep[0]:6.1f},{ep[1]:5.1f})  ", _LC_NUM),
-                    ("predykcja:(", _LC_PRED),
+                    ("prediction:(", _LC_PRED),
                     (f"{pp[0]:6.1f},{pp[1]:5.1f})", _LC_NUM),
                 ]
                 if tgt is not None:
-                    segs += [("  cel:(", _LC_TGT),
+                    segs += [("  target:(", _LC_TGT),
                               (f"{tgt[0]:6.1f},{tgt[1]:5.1f})", _LC_NUM)]
                 segs.append((f"  err:{err:.2f}", _LC_ERR))
                 _blit_segs(surf, f_log, segs, 12, log_y + 26 + i * 15)
 
             re_val = rmse(est[:k, :2], states[:k, :2]) if k >= 2 else 0.0
             me_val = mae(est[:k, :2],  states[:k, :2]) if k >= 2 else 0.0
-            rp     = sim_base["rmse_pred"]
-            mp     = sim_base["mae_pred"]
+            # A prediction made at step i targets step i+hor, so it can be scored
+            # only once that step has been revealed: i + hor <= step.
+            n_pred = k - hor
+            if n_pred >= 1:
+                pred_true = states[hor:hor + n_pred, :2]
+                rp_str = f"{rmse(preds[:n_pred], pred_true):.3f}"
+                mp_str = f"{mae(preds[:n_pred], pred_true):.3f}"
+            else:
+                rp_str = mp_str = "  -  "
             summary = (f"  RMSE_est:{re_val:.3f}   MAE_est:{me_val:.3f}"
-                       f"   RMSE_pred:{rp:.3f}   MAE_pred:{mp:.3f}"
-                       f"   krok: {step + 1} / {n_steps}")
-            surf.blit(f_sm.render(summary, False, C_TEXT), (12, H - 18))
+                       f"   RMSE_pred:{rp_str}   MAE_pred:{mp_str}"
+                       f"   step: {step + 1} / {n_steps}")
+            surf.blit(f_sm.render(summary, True, C_TEXT), (12, H - 18))
 
-        # ── Pole symulacji ─────────────────────────────────────────────────────
+        # ── Plot area ──────────────────────────────────────────────────────────
         surf.set_clip(fr)
         draw_grid(surf, conv, bounds, fr)
 
-        # Pełna (przyciemniona) trasa w tle
+        # Full (dimmed) track in the background
         draw_polyline(surf, C_TRUE_DIM,
                       [conv(states[i, :2]) for i in range(n_steps)], 1)
-        # Odkryta trasa do bieżącego kroku
+        # Track revealed up to the current step
         if k >= 2:
             draw_polyline(surf, C_TRUE,
                           [conv(states[i, :2]) for i in range(k)], 2)
 
-        # Pomiary — wg stanu freeze
+        # Measurements, depending on the freeze state
         if freeze_state == "none":
             meas_ranges = [(0, k)]
         elif freeze_state == "frozen":
@@ -626,7 +658,7 @@ def main() -> None:
                     col = C_OUTLIER if outlier_m[i] else C_MEAS
                     pygame.draw.circle(surf, col, conv(meas[i]), 4, 1)
 
-        # Estymacja FK — wg stanu freeze
+        # KF estimate, depending on the freeze state
         if freeze_state == "none":
             if k >= 2:
                 draw_polyline(surf, C_EST, [conv(est[i, :2]) for i in range(k)], 2)
@@ -644,21 +676,21 @@ def main() -> None:
                 pygame.draw.circle(surf, C_FREEZE_COL,
                                    conv(states[freeze_step, :2]), 7, 2)
         elif freeze_state == "recovered" and sim_recovered is not None:
-            # 1. Pomarańczowa przed freeze_step
+            # 1. Orange line before freeze_step
             normal_end = min(k, freeze_step + 1)
             if normal_end >= 2:
                 draw_polyline(surf, C_EST,
                               [conv(sim_base["estimates"][i, :2])
                                for i in range(normal_end)], 2)
-            # 2. Czerwona przerywana GAP: freeze_step..recover_step-1
-            #    recover_step jest pierwszym krokiem Z pomiarem → gap kończy się na recover_step-1
+            # 2. Red dashed GAP: freeze_step..recover_step-1
+            #    recover_step is the first step WITH a measurement, so the gap ends at recover_step-1
             gap_draw_end = min(k, recover_step)   # range(freeze_step, gap_draw_end) → ..recover_step-1
             if freeze_step < gap_draw_end:
                 p1 = conv(sim_freeze["estimates"][freeze_step, :2])
                 p2 = conv(sim_freeze["estimates"][gap_draw_end - 1, :2])
                 draw_dashed(surf, C_FREEZE_COL, p1, p2)
-            # 3. Pomarańczowa po wznowieniu, zaczynając od końca open-loop (ciągłość wizualna)
-            #    Łącznik: sim_freeze[recover_step-1] → sim_recovered[recover_step..]
+            # 3. Orange line after resuming, starting at the open-loop end (visual continuity)
+            #    Connector: sim_freeze[recover_step-1] → sim_recovered[recover_step..]
             if recover_step <= k:
                 conn = conv(sim_freeze["estimates"][recover_step - 1, :2])
                 body = [conv(sim_recovered["estimates"][i, :2])
@@ -666,14 +698,14 @@ def main() -> None:
                 rec_pts = [conn] + body
                 if len(rec_pts) >= 2:
                     draw_polyline(surf, C_EST, rec_pts, 2)
-            # Markery zdarzeń
+            # Event markers
             pygame.draw.circle(surf, C_FREEZE_COL,
                                conv(states[freeze_step, :2]), 7, 2)
             if recover_step < n_steps:
                 pygame.draw.circle(surf, (80, 220, 90),
                                    conv(states[recover_step, :2]), 7, 2)
 
-        # Predykcja (strzałka)
+        # Prediction (arrow)
         est_now  = conv(est[step, :2])
         pred_now = conv(preds[step])
         draw_dashed(surf, C_PRED, est_now, pred_now)
@@ -686,24 +718,24 @@ def main() -> None:
             drone_col = C_EST
         elif freeze_state == "frozen":
             drone_col = C_FREEZE_COL
-        else:  # recovered — pomiary wróciły
+        else:  # recovered: measurements are back
             drone_col = C_EST
         draw_drone(surf, est_now, drone_col)
 
-        # Etykieta freeze
+        # Freeze label
         if freeze_state == "frozen":
-            fr_lbl = f_med.render(f"FREEZE od k={freeze_step+1}  —  FK open-loop", False, C_FREEZE_COL)
+            fr_lbl = f_med.render(f"FREEZE from k={freeze_step+1}  —  KF open-loop", True, C_FREEZE_COL)
             surf.blit(fr_lbl, (fr.centerx - fr_lbl.get_width() // 2, fr.top + 8))
         elif freeze_state == "recovered":
             fr_lbl = f_med.render(
-                f"GAP k={freeze_step+1}..{recover_step-1}  |  wznowienie k={recover_step}",
-                False, (80, 220, 90),
+                f"GAP k={freeze_step+1}..{recover_step-1}  |  resumed k={recover_step}",
+                True, (80, 220, 90),
             )
             surf.blit(fr_lbl, (fr.centerx - fr_lbl.get_width() // 2, fr.top + 8))
 
         surf.set_clip(None)
 
-        # ── Overlay błędu danych (tryb REAL bez danych) ───────────────────────
+        # ── Data error overlay (REAL mode without data) ───────────────────────
         if mode == "real" and _data_error:
             dim = pygame.Surface((fr.w, fr.h), pygame.SRCALPHA)
             dim.fill((18, 6, 6, 215))
@@ -718,16 +750,16 @@ def main() -> None:
             pygame.draw.rect(surf, (50, 12, 12), (box_x, box_y, box_w, box_h), border_radius=8)
             pygame.draw.rect(surf, (210, 45, 45), (box_x, box_y, box_w, box_h), 2, border_radius=8)
 
-            title = f_big.render("Brak danych TrajAir", False, (255, 65, 65))
+            title = f_big.render("TrajAir data not found", True, (255, 65, 65))
             surf.blit(title, (fr.centerx - title.get_width() // 2, box_y + 12))
 
             for i, line in enumerate(lines):
-                ls = f_sm.render(line, False, (215, 155, 155))
+                ls = f_sm.render(line, True, (215, 155, 155))
                 surf.blit(ls, (fr.centerx - ls.get_width() // 2, box_y + 48 + i * 22))
 
             hint = f_xs.render(
-                "Wróć do trybu SYNTH [M]  lub  pobierz dane — patrz README.md",
-                False, (120, 100, 100),
+                "Switch back to SYNTH [M]  or  download the data — see README.md",
+                True, (120, 100, 100),
             )
             surf.blit(hint, (fr.centerx - hint.get_width() // 2, box_y + box_h - 18))
 
@@ -736,10 +768,10 @@ def main() -> None:
 
         # Zoom indicator
         if cam_zoom < 0.95 or cam_zoom > 1.05 or abs(cam_pan[0]) > 2 or abs(cam_pan[1]) > 2:
-            zoom_lbl = f_xs.render(f"zoom {cam_zoom:.1f}x   R = reset widoku", False, C_DIM)
+            zoom_lbl = f_xs.render(f"zoom {cam_zoom:.1f}x   R = reset view", True, C_DIM)
             surf.blit(zoom_lbl, (fr.left + 6, fr.top + 6))
 
-        # ── Toolbar: suwaki i przyciski ────────────────────────────────────────
+        # ── Toolbar: sliders and buttons ───────────────────────────────────────
         for sl in sliders:
             sl.draw(surf, f_sm, f_label, compact=True)
 
@@ -749,7 +781,7 @@ def main() -> None:
             btn.draw(surf, f_med)
 
         if step >= n_steps - 1:
-            surf.blit(f_med.render("KONIEC", False, C_DIM), (W - 80, 60))
+            surf.blit(f_med.render("END", True, C_DIM), (W - 80, 60))
 
         pygame.display.flip()
 

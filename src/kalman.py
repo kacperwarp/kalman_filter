@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 import numpy as np
 
 
 class KalmanFilter:
-    """Liniowy filtr Kalmana dla modelu CV 2D. Stan: [x, y, vx, vy]^T"""
+    """Linear Kalman filter for a 2D constant-velocity (CV) model. State: [x, y, vx, vy]^T"""
 
     def __init__(
         self,
@@ -21,41 +23,41 @@ class KalmanFilter:
         self.P = P0.copy()
 
     def predict(self) -> None:
-        """Faza predykcji: projekcja stanu i kowariancji naprzód."""
+        """Prediction step: project the state and covariance forward."""
         self.x = self.F @ self.x
         self.P = self.F @ self.P @ self.F.T + self.Q
 
     def update(self, z: np.ndarray, gate: float | None = None) -> bool:
-        """Faza korekcji. gate: próg chi² (None = brak bramkowania). Zwraca True jeśli pomiar przyjęty."""
-        S  = self.H @ self.P @ self.H.T + self.R          # kowariancja innowacji
-        nu = z - self.H @ self.x                           # innowacja
+        """Correction step. gate: chi² threshold (None = no gating). Returns True if the measurement was accepted."""
+        S  = self.H @ self.P @ self.H.T + self.R          # innovation covariance
+        nu = z - self.H @ self.x                           # innovation
 
         if gate is not None:
-            maha2 = float(nu @ np.linalg.solve(S, nu))    # odległość Mahalanobisa²
+            maha2 = float(nu @ np.linalg.solve(S, nu))    # squared Mahalanobis distance
             if maha2 > gate:
-                return False                                # odrzuć outlier
+                return False                                # reject outlier
 
-        K  = self.P @ self.H.T @ np.linalg.inv(S)         # wzmocnienie Kalmana
+        K  = self.P @ self.H.T @ np.linalg.inv(S)         # Kalman gain
         self.x = self.x + K @ nu
-        # Forma Josepha: (I-KH)P(I-KH)^T + KRK^T — numerycznie stabilna,
-        # gwarantuje symetrię i dodatnią określoność P przy błędach numerycznych.
+        # Joseph form: (I-KH)P(I-KH)^T + KRK^T is numerically stable and keeps P
+        # symmetric and positive definite despite rounding errors.
         I_KH = np.eye(len(self.x)) - K @ self.H
         self.P = I_KH @ self.P @ I_KH.T + K @ self.R @ K.T
         return True
 
     def predict_ahead(self, n: int) -> np.ndarray:
-        """Wielokrokowa predykcja pozycji na n kroków naprzód. Zwraca (2,): [x, y]."""
+        """Multi-step position prediction n steps ahead. Returns (2,): [x, y]."""
         Fn = np.linalg.matrix_power(self.F, n)
         return (Fn @ self.x)[:2]
 
     def predict_ahead_with_cov(self, n: int) -> tuple[np.ndarray, np.ndarray]:
         """
-        Wielokrokowa predykcja z propagacją kowariancji.
-        Zwraca (pos (2,), P_pred (4,4)) gdzie P_pred = F^n P (F^n)^T + Q_sum.
+        Multi-step prediction with covariance propagation.
+        Returns (pos (2,), P_pred (4,4)) where P_pred = F^n P (F^n)^T + Q_sum.
         """
         Fn = np.linalg.matrix_power(self.F, n)
         P_pred = Fn @ self.P @ Fn.T
-        # Akumulacja Q przez n kroków (aproksymacja: suma Q dla stałego Q)
+        # Q accumulated over n steps (constant Q)
         Q_sum = sum(
             np.linalg.matrix_power(self.F, i) @ self.Q @ np.linalg.matrix_power(self.F, i).T
             for i in range(n)
