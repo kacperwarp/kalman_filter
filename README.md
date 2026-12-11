@@ -133,7 +133,7 @@ Running the notebook saves every figure to `results/` (not tracked in git).
 python -m pytest tests/ -v
 ```
 
-The tests check state prediction, the covariance update (P stays symmetric and positive definite), outlier rejection by gating and filter behaviour during a measurement gap. GitHub Actions runs them on Python 3.9 and 3.12 for every push.
+The tests check state prediction, the covariance update (P stays symmetric and positive definite), outlier rejection by gating and filter behaviour during a measurement gap. GitHub Actions runs them on Python 3.10 and 3.13 for every push (Python 3.9 is end-of-life and no longer available on GitHub runners, but the code still runs on it).
 
 ## Model
 
